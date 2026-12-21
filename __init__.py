@@ -163,6 +163,32 @@ def _rebuild_wire(scene, pts):
     me.update()
 
 
+def _world_verts(me, matrix):
+    """World-space vertices of a mesh in double precision.
+
+    `matrix_world @ v.co` returns single precision, which rounds each vertex
+    separately and so bends flat faces, more so the further from the origin.
+    """
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    M = np.array(matrix, float)
+    return co.reshape(-1, 3).astype(float) @ M[:3, :3].T + M[:3, 3]
+
+
+def _set_warped_mesh(ob, warped, edges, faces):
+    """Fill ob's mesh with world-space vertices, stored about their own centre.
+
+    Mesh coordinates are single precision: keeping them small, with the offset in
+    the object's location, is what keeps flat faces flat far from the origin.
+    """
+    origin = ((warped.min(0) + warped.max(0)) / 2).astype(np.float32).astype(float)
+    me = ob.data
+    me.clear_geometry()
+    me.from_pydata((warped - origin).tolist(), edges, faces)
+    me.update()
+    ob.matrix_world = Matrix.Translation(origin.tolist())
+
+
 def _warped_target(scene, H):
     """Return (warped_verts, (edges, faces)) for the target with modifiers applied."""
     tgt = scene.homography.target
@@ -179,7 +205,7 @@ def _warped_target(scene, H):
         me = None
 
     if me is not None and len(me.vertices):
-        base = np.array([list(mw @ v.co) for v in me.vertices], float)
+        base = _world_verts(me, mw)
         faces = [tuple(p.vertices) for p in me.polygons]
         edges = [] if faces else [tuple(e.vertices) for e in me.edges]
         warped = apply_H(H, base)
@@ -191,7 +217,7 @@ def _warped_target(scene, H):
     # fallback: base mesh, no modifiers
     if not len(tgt.data.vertices):
         return None, None
-    base = np.array([list(mw @ v.co) for v in tgt.data.vertices], float)
+    base = _world_verts(tgt.data, mw)
     faces = [tuple(p.vertices) for p in tgt.data.polygons]
     edges = [] if faces else [tuple(e.vertices) for e in tgt.data.edges]
     return apply_H(H, base), (edges, faces)
@@ -208,13 +234,9 @@ def _rebuild_preview(scene, H):
         return
     edges, faces = topo
     pv = _mesh_object(PREVIEW_NAME, get_collection())
-    pv.matrix_world = Matrix.Identity(4)
     pv.hide_select = True
     pv.hide_viewport = False
-    me = pv.data
-    me.clear_geometry()
-    me.from_pydata([tuple(p) for p in warped], edges, faces)
-    me.update()
+    _set_warped_mesh(pv, warped, edges, faces)
 
 
 # ---------------------------------------------------------------------------
@@ -432,9 +454,8 @@ class HOMOGRAPHY_OT_bake(Operator):
             return {"CANCELLED"}
         edges, faces = topo
         me = bpy.data.meshes.new(RESULT_NAME)
-        me.from_pydata([tuple(p) for p in warped], edges, faces)
-        me.update()
         ob = bpy.data.objects.new(RESULT_NAME, me)
+        _set_warped_mesh(ob, warped, edges, faces)
         context.scene.collection.objects.link(ob)
         self.report({"INFO"}, f"Baked '{ob.name}'")
         return {"FINISHED"}
