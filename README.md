@@ -33,7 +33,9 @@ Corners of the cage are pinned in **exact 5-point groups**: grab any one corner
 (gizmo dot, or select + <kbd>G</kbd>) and move it. Its three edge-neighbours and its
 diagonal antipode stay put. Those 5 constrained points determine a unique 3D
 homography; the remaining 3 corners are solved so all six faces stay planar. Every
-drag is an exact projective cuboid — there's no best-fit and no invalid state.
+drag is an exact projective cuboid — there's no best-fit. A corner can't be dragged
+through the plane of three held corners, as that would send part of the cage through
+infinity: it stops at the last valid position.
 
 Two ways to move a corner:
 
@@ -49,7 +51,10 @@ Both re-solve the homography live.
   preview is a real, separately-built mesh using the perspective w-divide.)
 * **Bake** writes the warped result to a new, independent mesh object.
 * The current 4x4 matrix is shown in the panel; **Copy Matrix** copies it to the
-  clipboard as a Python nested list.
+  clipboard as a Python nested list. **Paste Matrix** sets the cage from a 4x4 on the
+  clipboard, to repeat a transform on another mesh or in another file: build a cage
+  there first. It reads any 16 numbers in row order (a Python list, a NumPy array, a
+  Blender `Matrix`). The matrix is in world coordinates.
 
 ## Install
 

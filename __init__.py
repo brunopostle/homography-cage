@@ -17,7 +17,8 @@ INTERACTION (exact, 5-point)
     (the diagonally opposite corner) stay put. Those 5 constrained corners
     determine a unique 3D homography, and the remaining 3 corners are moved to
     the positions that keep all six faces planar. Every drag is an exact
-    projective cuboid — no best-fit, no invalid states.
+    projective cuboid — no best-fit. A corner stops where going further would
+    send part of the cage through infinity.
 
     Two ways to move a corner:
       * drag its gizmo dot   -> free translation parallel to the view plane
@@ -30,13 +31,16 @@ OUTPUT
       homography, so the preview is a real transformed mesh built with the
       perspective w-divide).
     * "Bake" writes the warped result to a new, independent mesh object.
-    * The 4x4 is shown in the panel; "Copy Matrix" yields a Python list.
+    * The 4x4 is shown in the panel; "Copy Matrix" yields a Python list,
+      and "Paste Matrix" sets the cage from one.
 
 INSTALL   Zip this folder (blender_manifest.toml at the top level of the zip),
           then either drag-and-drop the zip onto a Blender window, or use
           Edit > Preferences > Get Extensions > (dropdown) > Install from Disk.
 USE       View3D > Sidebar (N) > "Homography" tab > Build Cage, then drag corners.
 """
+
+import re
 
 import bpy
 import numpy as np
@@ -54,10 +58,9 @@ WIRE_NAME, PREVIEW_NAME, RESULT_NAME = (
     "Homography_Result",
 )
 CORNER_PREFIX, SRC_KEY = "HCorner_", "homography_src"
-MATRIX_KEY = "homography_matrix"
+MATRIX_KEY, CORNERS_KEY = "homography_matrix", "homography_corners"
 
 _updating = False  # re-entrancy guard for the depsgraph handler
-_cache = {}  # last-known corner positions, to detect the grabbed one
 
 
 def corner_order():
@@ -133,6 +136,46 @@ def apply_H(H, P):
     w = Q[:, 3:4]
     w = np.where(np.abs(w) < 1e-9, np.sign(w) * 1e-9 + 1e-12, w)
     return Q[:, :3] / w
+
+
+def horizon_clear(H, P):
+    """Whether every point of P is on the same side of H's horizon.
+
+    The horizon is the plane that H sends to infinity (w = 0). A cage that
+    reaches it is infinitely large, and one that crosses it is torn in two, with
+    its far part flipped to the other side.
+    """
+    w = np.c_[P, np.ones(len(P))] @ H[3]
+    w = w * np.sign(w.sum())
+    return bool(w.min() > 1e-3 * w.max())
+
+
+def matrix_problem(H, src):
+    """Why H can't be used with the cage corners src, or None if it can."""
+    if not np.isfinite(H).all():
+        return "Matrix has values that are not finite"
+    if not horizon_clear(H, src):
+        return "Matrix sends part of the cage to infinity"
+    d = apply_H(H, src)
+    size = np.linalg.svd(d - d.mean(0), compute_uv=False)
+    if not size[2] > 1e-6 * size[0]:
+        return "Matrix flattens the cage"
+    return None
+
+
+_NUMBER = re.compile(r"(?<![\w.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?![\w.])")
+
+
+def parse_matrix(text):
+    """The 4x4 in text, row by row, or None if it isn't exactly 16 numbers.
+
+    Reads what Copy Matrix writes, and other ways of printing a matrix: a nested
+    list, a NumPy array, a mathutils Matrix, JSON or plain columns.
+    """
+    if re.search(r"\b(?:nan|inf|infinity)\b", text, re.IGNORECASE):
+        return None
+    values = [float(v) for v in _NUMBER.findall(text)]
+    return np.array(values).reshape(4, 4) if len(values) == 16 else None
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +313,35 @@ def _rebuild_preview(scene, H):
 # ---------------------------------------------------------------------------
 
 
+def _last_corners(cage, scene, src):
+    """Corner positions as last solved, kept on the cage so files and undo have them."""
+    if CORNERS_KEY in cage:
+        return np.array(cage[CORNERS_KEY], float).reshape(8, 3)
+    return apply_H(_get_matrix(scene), src)  # a file from an older version
+
+
+def _set_corners(empties, pts):
+    for e, now, p in zip(empties, _positions(empties), pts):
+        if not np.array_equal(now.astype(np.float32), p.astype(np.float32)):
+            e.location = p.tolist()
+
+
+def _set_cage(scene, cage, empties, pts, H):
+    """Move the corners to pts, and everything that depends on them with H."""
+    global _updating
+    _updating = True
+    try:
+        _set_corners(empties, pts)
+        cage[CORNERS_KEY] = _positions(empties).ravel().tolist()
+        _set_matrix(scene, H)
+        _rebuild_wire(scene, pts)
+        _rebuild_preview(scene, H)
+    finally:
+        _updating = False
+
+
 def propagate(scene):
-    global _updating, _cache
+    global _updating
     if _updating:
         return
     cage = scene.objects.get(CAGE_NAME)
@@ -284,9 +354,7 @@ def propagate(scene):
     diag = float(np.linalg.norm(src.max(0) - src.min(0))) or 1.0
     eps = 1e-7 * diag
 
-    prev = np.array(
-        [_cache.get(e.name, tuple(cur[i])) for i, e in enumerate(empties)], float
-    )
+    prev = _last_corners(cage, scene, src)
     d = np.linalg.norm(cur - prev, axis=1)
     g = int(np.argmax(d))
     if d[g] < eps:
@@ -297,24 +365,21 @@ def propagate(scene):
 
     H = solve_homography_3d(src[five], cur[five])
 
-    # degeneracy guard: if the grabbed corner crossed a plane of 3 held corners,
-    # the 5 approach coplanarity and H blows up — skip until back in a valid region
-    if np.abs(apply_H(H, src[five]) - cur[five]).max() > 1e-3 * diag:
+    # a corner dragged on to or through a plane of 3 held corners has no valid
+    # cage: near the plane H blows up, and beyond it the cage crosses the horizon.
+    # Put it back where it was last valid
+    if np.abs(
+        apply_H(H, src[five]) - cur[five]
+    ).max() > 1e-3 * diag or not horizon_clear(H, src):
+        _updating = True
+        try:
+            _set_corners(empties, prev)
+        finally:
+            _updating = False
         return
 
-    computed = apply_H(H, src[others])
-    _updating = True
-    try:
-        for k, i in enumerate(others):
-            empties[i].location = tuple(float(v) for v in computed[k])
-        _set_matrix(scene, H)
-        _rebuild_wire(scene, _positions(empties))
-        _rebuild_preview(scene, H)
-    finally:
-        _updating = False
-
-    for i, e in enumerate(empties):
-        _cache[e.name] = tuple(e.location)
+    cur[others] = apply_H(H, src[others])
+    _set_cage(scene, cage, empties, cur, H)
 
 
 @persistent
@@ -390,7 +455,6 @@ class HOMOGRAPHY_OT_build(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        global _cache
         scene = context.scene
         coll = get_collection()
 
@@ -413,7 +477,7 @@ class HOMOGRAPHY_OT_build(Operator):
         cage[SRC_KEY] = [float(v) for p in src for v in p]
 
         size = float(np.linalg.norm(np.ptp(np.asarray(src), axis=0))) * 0.03 + 1e-3
-        _cache = {}
+        empties = []
         for i, p in enumerate(src):
             name = f"{CORNER_PREFIX}{i}"
             e = scene.objects.get(name) or bpy.data.objects.new(name, None)
@@ -422,12 +486,9 @@ class HOMOGRAPHY_OT_build(Operator):
             e.parent = None
             e.empty_display_type = "SPHERE"
             e.empty_display_size = size
-            e.location = p
-            _cache[name] = tuple(p)
+            empties.append(e)
 
-        _set_matrix(scene, np.eye(4))
-        _rebuild_wire(scene, np.asarray(src))
-        _rebuild_preview(scene, np.eye(4))
+        _set_cage(scene, cage, empties, np.asarray(src, float), np.eye(4))
         for a in context.screen.areas:
             if a.type == "VIEW_3D":
                 a.tag_redraw()
@@ -444,7 +505,6 @@ class HOMOGRAPHY_OT_reset(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        global _cache, _updating
         scene = context.scene
         cage = scene.objects.get(CAGE_NAME)
         empties = corner_empties(scene)
@@ -452,16 +512,7 @@ class HOMOGRAPHY_OT_reset(Operator):
             self.report({"WARNING"}, "No cage")
             return {"CANCELLED"}
         src = np.asarray(cage[SRC_KEY], float).reshape(8, 3)
-        _updating = True
-        try:
-            for e, p in zip(empties, src):
-                e.location = tuple(float(v) for v in p)
-                _cache[e.name] = tuple(float(v) for v in p)
-            _set_matrix(scene, np.eye(4))
-            _rebuild_wire(scene, src)
-            _rebuild_preview(scene, np.eye(4))
-        finally:
-            _updating = False
+        _set_cage(scene, cage, empties, src, np.eye(4))
         return {"FINISHED"}
 
 
@@ -494,7 +545,6 @@ class HOMOGRAPHY_OT_clear(Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        global _cache
         for name in [CAGE_NAME, WIRE_NAME, PREVIEW_NAME] + [
             f"{CORNER_PREFIX}{i}" for i in range(8)
         ]:
@@ -504,7 +554,6 @@ class HOMOGRAPHY_OT_clear(Operator):
                 bpy.data.objects.remove(ob, do_unlink=True)
                 if isinstance(data, bpy.types.Mesh) and data.users == 0:
                     bpy.data.meshes.remove(data)
-        _cache = {}
         return {"FINISHED"}
 
 
@@ -522,6 +571,35 @@ class HOMOGRAPHY_OT_copy_matrix(Operator):
         )
         context.window_manager.clipboard = txt
         self.report({"INFO"}, "Matrix copied")
+        return {"FINISHED"}
+
+
+class HOMOGRAPHY_OT_paste_matrix(Operator):
+    bl_idname = "homography.paste_matrix"
+    bl_label = "Paste Matrix"
+    bl_description = (
+        "Set the cage from a 4x4 on the clipboard, as Copy Matrix writes it"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        scene = context.scene
+        cage = scene.objects.get(CAGE_NAME)
+        empties = corner_empties(scene)
+        if cage is None or not empties or SRC_KEY not in cage:
+            self.report({"WARNING"}, "Build a cage first")
+            return {"CANCELLED"}
+        H = parse_matrix(context.window_manager.clipboard)
+        if H is None:
+            self.report({"WARNING"}, "Clipboard is not a 4x4 matrix (16 numbers)")
+            return {"CANCELLED"}
+        src = np.asarray(cage[SRC_KEY], float).reshape(8, 3)
+        problem = matrix_problem(H, src)
+        if problem:
+            self.report({"WARNING"}, problem)
+            return {"CANCELLED"}
+        _set_cage(scene, cage, empties, apply_H(H, src), H)
+        self.report({"INFO"}, "Matrix pasted")
         return {"FINISHED"}
 
 
@@ -624,7 +702,9 @@ class HOMOGRAPHY_PT_panel(Panel):
             row = box.row(align=True)
             for c in range(4):
                 row.label(text=f"{m[r * 4 + c]:.4f}")
-        layout.operator("homography.copy_matrix", icon="COPYDOWN")
+        row = layout.row(align=True)
+        row.operator("homography.copy_matrix", icon="COPYDOWN")
+        row.operator("homography.paste_matrix", icon="PASTEDOWN")
 
 
 classes = (
@@ -635,6 +715,7 @@ classes = (
     HOMOGRAPHY_OT_bake,
     HOMOGRAPHY_OT_clear,
     HOMOGRAPHY_OT_copy_matrix,
+    HOMOGRAPHY_OT_paste_matrix,
     HOMOGRAPHY_GGT_corners,
     HOMOGRAPHY_PT_panel,
 )
