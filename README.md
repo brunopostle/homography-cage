@@ -82,6 +82,12 @@ Requires Blender 4.2+ and NumPy (bundled with Blender's Python).
    resulting matrix.
 3. **Bake** to commit the warp to a new mesh, or **Reset** to return to identity.
 
+## Releasing
+
+Set `version` in `blender_manifest.toml`, add a section for it to `CHANGELOG.md`, commit,
+then push a tag `vX.Y.Z` of the same version. GitHub Actions builds the zip, checks it
+with Blender's validator and publishes the release.
+
 ## License
 
 Bruno Postle <bruno@postle.net> July 2026

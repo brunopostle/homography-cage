@@ -1,0 +1,61 @@
+# Builds the installable extension zip and checks it with Blender's own validator.
+# A pushed tag vX.Y.Z also publishes it as a GitHub release; started by hand it
+# only builds and checks, and the zip is an artifact of the run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the version, and check that the tag has the same one
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("blender_manifest.toml", "rb"))["version"])')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, but blender_manifest.toml has version $version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ZIP=homography_cage-$version.zip" >> "$GITHUB_ENV"
+
+      - name: Build the zip
+        run: |
+          git archive --format=zip -o "$ZIP" HEAD \
+            __init__.py blender_manifest.toml LICENSE README.md screenshot.jpg
+          unzip -l "$ZIP"
+
+      # The validator is a script inside Blender, which PyPI has as the bpy wheel
+      - name: Validate the zip
+        run: |
+          pip download --quiet --no-deps --only-binary=:all: --python-version 3.11 \
+            --platform manylinux_2_28_x86_64 --dest "$RUNNER_TEMP" bpy==4.2.23
+          unzip -q "$RUNNER_TEMP"/bpy-*.whl '*/bl_pkg/cli/*' -d "$RUNNER_TEMP/blender"
+          python3 "$(find "$RUNNER_TEMP/blender" -name blender_ext.py)" validate "$ZIP"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: extension
+          path: ${{ env.ZIP }}
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # this version's section of CHANGELOG.md
+          awk -v h="## $VERSION" '/^## /{on = ($0 == h); next} on' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$ZIP" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$ZIP" --verify-tag \
+              --title "Homography Cage $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
