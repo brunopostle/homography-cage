@@ -54,6 +54,7 @@ WIRE_NAME, PREVIEW_NAME, RESULT_NAME = (
     "Homography_Result",
 )
 CORNER_PREFIX, SRC_KEY = "HCorner_", "homography_src"
+MATRIX_KEY = "homography_matrix"
 
 _updating = False  # re-entrancy guard for the depsgraph handler
 _cache = {}  # last-known corner positions, to detect the grabbed one
@@ -161,6 +162,31 @@ def _rebuild_wire(scene, pts):
     me.clear_geometry()
     me.from_pydata([tuple(p) for p in pts], box_edges(), [])
     me.update()
+
+
+def _set_matrix(scene, H):
+    """Store H for display, and in double precision on the cage."""
+    values = [float(v) for v in np.asarray(H).reshape(16)]
+    scene.homography.matrix = values
+    cage = scene.objects.get(CAGE_NAME)
+    if cage is not None:
+        cage[MATRIX_KEY] = values
+
+
+def _get_matrix(scene):
+    """The current H, in double precision where the cage has it.
+
+    Blender's float properties are single precision, which far from the world
+    origin is enough to put the result in the wrong place. The property still
+    wins if the two disagree (no cage, an older file, or a script set it).
+    """
+    shown = np.array(scene.homography.matrix, float)
+    cage = scene.objects.get(CAGE_NAME)
+    if cage is not None and MATRIX_KEY in cage:
+        exact = np.array(cage[MATRIX_KEY], float)
+        if np.array_equal(exact.astype(np.float32), shown.astype(np.float32)):
+            return exact.reshape(4, 4)
+    return shown.reshape(4, 4)
 
 
 def _world_verts(me, matrix):
@@ -281,7 +307,7 @@ def propagate(scene):
     try:
         for k, i in enumerate(others):
             empties[i].location = tuple(float(v) for v in computed[k])
-        scene.homography.matrix = [float(v) for v in H.reshape(16)]
+        _set_matrix(scene, H)
         _rebuild_wire(scene, _positions(empties))
         _rebuild_preview(scene, H)
     finally:
@@ -399,7 +425,7 @@ class HOMOGRAPHY_OT_build(Operator):
             e.location = p
             _cache[name] = tuple(p)
 
-        scene.homography.matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        _set_matrix(scene, np.eye(4))
         _rebuild_wire(scene, np.asarray(src))
         _rebuild_preview(scene, np.eye(4))
         for a in context.screen.areas:
@@ -431,7 +457,7 @@ class HOMOGRAPHY_OT_reset(Operator):
             for e, p in zip(empties, src):
                 e.location = tuple(float(v) for v in p)
                 _cache[e.name] = tuple(float(v) for v in p)
-            scene.homography.matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            _set_matrix(scene, np.eye(4))
             _rebuild_wire(scene, src)
             _rebuild_preview(scene, np.eye(4))
         finally:
@@ -447,7 +473,7 @@ class HOMOGRAPHY_OT_bake(Operator):
 
     def execute(self, context):
         scene = context.scene
-        H = np.array(scene.homography.matrix, float).reshape(4, 4)
+        H = _get_matrix(scene)
         warped, topo = _warped_target(scene, H)
         if warped is None:
             self.report({"WARNING"}, "Set a mesh Target first")
@@ -488,13 +514,10 @@ class HOMOGRAPHY_OT_copy_matrix(Operator):
     bl_description = "Copy the 4x4 as a Python nested list"
 
     def execute(self, context):
-        m = list(context.scene.homography.matrix)
-        rows = [m[0:4], m[4:8], m[8:12], m[12:16]]
+        rows = _get_matrix(context.scene).tolist()
         txt = (
             "H = [\n"
-            + ",\n".join(
-                "    [" + ", ".join(f"{v:.10g}" for v in r) + "]" for r in rows
-            )
+            + ",\n".join("    [" + ", ".join(repr(v) for v in r) + "]" for r in rows)
             + "\n]\n"
         )
         context.window_manager.clipboard = txt
@@ -571,9 +594,7 @@ class HomographyProps(PropertyGroup):
     preview: BoolProperty(
         name="Live Preview",
         default=True,
-        update=lambda self, ctx: _rebuild_preview(
-            ctx.scene, np.array(ctx.scene.homography.matrix).reshape(4, 4)
-        ),
+        update=lambda self, ctx: _rebuild_preview(ctx.scene, _get_matrix(ctx.scene)),
     )
 
 
