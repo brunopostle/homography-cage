@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "homography_cage"
-version = "2.1.0"
+version = "2.2.0"
 name = "Homography Cage"
 tagline = "Author a 3D perspective (homography) transform by dragging cage corners"
 maintainer = "Bruno Postle <bruno@postle.net>"

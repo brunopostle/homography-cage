@@ -401,8 +401,18 @@ def homography_depsgraph_handler(scene, depsgraph):
 
 
 def _world_bbox_corners(ob):
-    pts = np.array([list(ob.matrix_world @ v.co) for v in ob.data.vertices], float)
+    """Corners of the mesh's world bounding box, given some depth where it is flat.
+
+    A cage with no thickness has no unique homography, so none of its corners
+    could be dragged.
+    """
+    pts = _world_verts(ob.data, ob.matrix_world)
     lo, hi = pts.min(0), pts.max(0)
+    size = float((hi - lo).max())
+    flat = hi - lo <= 1e-3 * size
+    pad = 0.05 * size if size > 1e-6 else 1.0
+    mid = (lo + hi) / 2
+    lo, hi = np.where(flat, mid - pad, lo), np.where(flat, mid + pad, hi)
     ax = (lo, hi)
     return [(ax[x][0], ax[y][1], ax[z][2]) for (x, y, z) in corner_order()]
 

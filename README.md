@@ -76,7 +76,8 @@ Requires Blender 4.2+ and NumPy (bundled with Blender's Python).
 ## Use
 
 1. Select a mesh object (optional — used as the transform target and to size the
-   initial cage), then **View3D > Sidebar (N) > Homography tab > Build Cage**.
+   initial cage), then **View3D > Sidebar (N) > Homography tab > Build Cage**. A flat
+   mesh gets a cage with a depth of a tenth of its size, centred on the mesh.
 2. Drag a corner to shape the perspective. The panel shows a live preview and the
    resulting matrix.
 3. **Bake** to commit the warp to a new mesh, or **Reset** to return to identity.
